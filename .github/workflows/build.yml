@@ -37,7 +37,15 @@ jobs:
           chmod +x gradlew
 
       - name: Build APK
-        run: ./gradlew :app:assembleRelease --no-daemon
+        run: |
+          set -e
+          ./gradlew :app:assembleRelease --no-daemon
+          APK="$(find app/build/outputs/apk/release -maxdepth 1 -type f -name '*.apk' -print -quit)"
+          if [ -z "$APK" ]; then
+            echo "No release APK was produced" >&2
+            exit 1
+          fi
+          echo "Built APK: $APK"
 
       - name: Package module zip
         run: |
@@ -54,7 +62,7 @@ jobs:
         with:
           name: EeveeAndroid-build-${{ github.run_number }}
           path: |
-            app/build/outputs/apk/release/app-release.apk
+            app/build/outputs/apk/release/*.apk
             EeveeAndroid.zip
           if-no-files-found: error
 
@@ -63,5 +71,5 @@ jobs:
         with:
           tag_name: v1.0.0-${{ github.run_number }}
           files: |
-            app/build/outputs/apk/release/app-release.apk
+            app/build/outputs/apk/release/*.apk
             EeveeAndroid.zip
