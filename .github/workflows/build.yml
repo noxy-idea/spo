@@ -11,18 +11,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Fetch pine
-        run: |
-          set -e
-          rm -rf third_party/pine
-          mkdir -p third_party
-          git clone --depth 1 https://github.com/canyie/pine third_party/pine
-          test -f third_party/pine/pine.h
-          echo "pine OK: $(git -C third_party/pine rev-parse --short HEAD)"
-
-      - name: Preflight
-        run: ./scripts/preflight.sh
-
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -34,8 +22,17 @@ jobs:
           SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           [ -x "$SDKM" ] || SDKM="$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager | head -1)"
           yes | "$SDKM" --licenses > /dev/null || true
-          "$SDKM" --install "platform-tools" "platforms;android-34" \
-            "build-tools;34.0.0" "ndk;26.1.10909125" > /dev/null
+          "$SDKM" --install "platform-tools" "platforms;android-34" "build-tools;34.0.0" > /dev/null
+
+      - name: Keystore
+        run: |
+          set -e
+          if [ ! -f ci.keystore ]; then
+            keytool -genkeypair -keystore ci.keystore -alias eevee \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass eevee123 -keypass eevee123 \
+              -dname "CN=EeveeSpotify Android"
+          fi
 
       - name: Gradle wrapper
         run: |
@@ -43,21 +40,21 @@ jobs:
           chmod +x gradlew
 
       - name: Build APK
-        run: ./gradlew :app:assembleRelease --no-daemon
-
-      - name: Package module zip
         run: |
           set -e
-          ./gradlew :module:externalNativeBuildRelease --no-daemon
-          mkdir -p out/zygisk/arm64-v8a out/zygisk/x86_64
-          find module/build -name libeeveeandroid.so -path '*arm64-v8a*' -exec cp {} out/zygisk/arm64-v8a/ \;
-          find module/build -name libeeveeandroid.so -path '*x86_64*' -exec cp {} out/zygisk/x86_64/ \;
-          cp module/src/main/zygisk/* out/
-          cd out && zip -r ../EeveeAndroid.zip . && cd ..
+          ./gradlew :app:assembleDebug --no-daemon
+          APK="$(find app/build/outputs/apk/debug -maxdepth 1 -type f -name '*.apk' -print -quit)"
+          [ -n "$APK" ] || { echo "APK が生成されていません" >&2; exit 1; }
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose "$APK"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: EeveeSpotify-${{ github.run_number }}
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
 
       - uses: softprops/action-gh-release@v2
+        if: github.ref == 'refs/heads/main'
         with:
           tag_name: v1.0.0-${{ github.run_number }}
-          files: |
-            app/build/outputs/apk/release/app-release.apk
-            EeveeAndroid.zip
+          files: app/build/outputs/apk/debug/*.apk

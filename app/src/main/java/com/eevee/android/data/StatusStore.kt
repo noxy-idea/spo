@@ -7,11 +7,13 @@ import java.io.File
 data class StatusItem(val id: String, val ok: Boolean, val detail: String)
 
 object StatusStore {
-    private fun file(ctx: Context) = File(ctx.getExternalFilesDir(null), "status.json")
+    private fun sources(ctx: Context) = listOf(
+        File("/data/local/tmp/eevee_status.json"),
+        File(ctx.getExternalFilesDir(null), "status.json"),
+    )
 
     fun load(ctx: Context): List<StatusItem> {
-        val f = file(ctx)
-        if (!f.exists()) return emptyList()
+        val f = sources(ctx).firstOrNull { it.exists() } ?: return emptyList()
         return runCatching {
             val arr = JSONObject(f.readText()).getJSONArray("items")
             (0 until arr.length()).map {
