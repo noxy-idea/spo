@@ -11,22 +11,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Fetch pine
-        run: |
-          set -e
-          rm -rf third_party/pine
-          mkdir -p third_party
-          git clone --depth 1 https://github.com/canyie/pine third_party/pine
-          test -f third_party/pine/pine.h
-          echo "pine OK: $(git -C third_party/pine rev-parse --short HEAD)"
-
-      - name: Preflight
-        run: ./scripts/preflight.sh
-
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
+
+      - name: Fetch ArtHook
+        run: ./scripts/fetch_arthook.sh
+
+      - name: Preflight
+        run: ./scripts/preflight.sh
 
       - name: Install SDK packages
         run: |
@@ -43,21 +37,40 @@ jobs:
           chmod +x gradlew
 
       - name: Build APK
-        run: ./gradlew :app:assembleRelease --no-daemon
+        run: |
+          set -e
+          ./gradlew :app:assembleDebug --no-daemon
+          APK="$(find app/build/outputs/apk/debug -maxdepth 1 -type f -name '*.apk' -print -quit)"
+          if [ -z "$APK" ]; then
+            echo "No debug APK was produced" >&2
+            exit 1
+          fi
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose --print-certs "$APK"
+          echo "Built APK: $APK"
 
       - name: Package module zip
         run: |
           set -e
           ./gradlew :module:externalNativeBuildRelease --no-daemon
-          mkdir -p out/zygisk/arm64-v8a out/zygisk/x86_64
+          mkdir -p out/zygisk/arm64-v8a out/LICENSES
           find module/build -name libeeveeandroid.so -path '*arm64-v8a*' -exec cp {} out/zygisk/arm64-v8a/ \;
-          find module/build -name libeeveeandroid.so -path '*x86_64*' -exec cp {} out/zygisk/x86_64/ \;
           cp module/src/main/zygisk/* out/
+          cp third_party/arthook/LICENSE out/LICENSES/ArtHook-Apache-2.0.txt
           cd out && zip -r ../EeveeAndroid.zip . && cd ..
 
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: EeveeAndroid-build-${{ github.run_number }}
+          path: |
+            app/build/outputs/apk/debug/*.apk
+            EeveeAndroid.zip
+          if-no-files-found: error
+
       - uses: softprops/action-gh-release@v2
+        if: github.ref == 'refs/heads/main'
         with:
           tag_name: v1.0.0-${{ github.run_number }}
           files: |
-            app/build/outputs/apk/release/app-release.apk
+            app/build/outputs/apk/debug/*.apk
             EeveeAndroid.zip

@@ -1,6 +1,6 @@
 #include "ads.h"
 #include "../util/jni_util.h"
-#include "../util/pine_compat.h"
+#include "../util/arthook_compat.h"
 #include "../util/status.h"
 
 namespace {
@@ -26,7 +26,7 @@ void hooks_ads(JNIEnv*) {
         if (!c) { e->ExceptionClear(); continue; }
         jmethodID m = e->GetMethodID(c, t.m, t.s);
         if (!m) { e->ExceptionClear(); continue; }
-        if (pine::hook(m, (void*)ret_false, nullptr)) ++ok;
+        if (eevee::native_hook::hook(e, c, m, reinterpret_cast<void*>(ret_false), nullptr)) ++ok;
     }
     status_set("ads", ok >= 3, ok >= 3 ? "広告フラグ無効化" : "hook 不足");
 }

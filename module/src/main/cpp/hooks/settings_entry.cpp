@@ -1,13 +1,15 @@
 #include "settings_entry.h"
 #include "../util/jni_util.h"
-#include "../util/pine_compat.h"
+#include "../util/log.h"
+#include <arthook/Hooked.h>
 #include "../util/status.h"
 
 namespace {
-void (*orig_onCreatePreferences)(JNIEnv*, jobject, jobject, jstring) = nullptr;
+arthook::Hooked g_onCreatePreferences;
 
 void onCreatePreferences_hook(JNIEnv* e, jobject thiz, jobject bundle, jstring key) {
-    if (orig_onCreatePreferences) orig_onCreatePreferences(e, thiz, bundle, key);
+    g_onCreatePreferences.invoke<void>(e, thiz, bundle, key);
+    if (e->ExceptionCheck()) return;
 
     jclass cls = e->GetObjectClass(thiz);
     jmethodID getScreen = e->GetMethodID(cls, "getPreferenceScreen",
@@ -66,9 +68,16 @@ void hooks_settings_entry(JNIEnv*) {
     }
     jmethodID m = e->GetMethodID(c, "onCreatePreferences",
                                  "(Landroid/os/Bundle;Ljava/lang/String;)V");
-    if (m && pine::hook(m, (void*)onCreatePreferences_hook,
-                        (void**)&orig_onCreatePreferences))
+    const arthook::Status result = m
+        ? g_onCreatePreferences.install(
+              e, c, "onCreatePreferences", "(Landroid/os/Bundle;Ljava/lang/String;)V",
+              reinterpret_cast<void*>(onCreatePreferences_hook))
+        : arthook::Status::kMethodNotFound;
+    if (result == arthook::Status::kOk)
         status_set("settings_entry", true, "設定 hook 登録");
-    else
+    else {
+        elog("ArtHook could not install settings hook: %s",
+             arthook::StatusToString(result));
         status_set("settings_entry", false, "hook 失敗");
+    }
 }

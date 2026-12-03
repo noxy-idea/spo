@@ -1,7 +1,7 @@
 #include "product_state.h"
 #include "../util/jni_util.h"
 #include "../util/log.h"
-#include "../util/pine_compat.h"
+#include "../util/arthook_compat.h"
 #include "../util/status.h"
 
 namespace {
@@ -34,7 +34,9 @@ void hooks_product_state(JNIEnv*) {
         jmethodID m = e->GetMethodID(c, t.method, t.sig);
         if (!m) { e->ExceptionClear(); ++missing; continue; }
         void* orig = nullptr;
-        if (pine::hook(m, (void*)(t.value ? ret_true : ret_false), &orig)) ++installed;
+        if (eevee::native_hook::hook(
+                e, c, m, reinterpret_cast<void*>(t.value ? ret_true : ret_false), &orig))
+            ++installed;
     }
     elog("product_state: %d ok / %d missing", installed, missing);
     status_set("premium", installed >= 6,
