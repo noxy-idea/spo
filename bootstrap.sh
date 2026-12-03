@@ -1023,10 +1023,6 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.7'
-
       - name: Fetch ArtHook
         run: ./scripts/fetch_arthook.sh
 
@@ -1042,13 +1038,18 @@ jobs:
           "$SDKM" --install "platform-tools" "platforms;android-34" \
             "build-tools;34.0.0" "ndk;26.1.10909125" > /dev/null
 
+      - name: Gradle wrapper
+        run: |
+          if [ ! -x gradlew ]; then gradle wrapper --gradle-version 8.7; fi
+          chmod +x gradlew
+
       - name: Build APK
-        run: gradle :app:assembleRelease --no-daemon
+        run: ./gradlew :app:assembleRelease --no-daemon
 
       - name: Package module zip
         run: |
           set -e
-          gradle :module:externalNativeBuildRelease --no-daemon
+          ./gradlew :module:externalNativeBuildRelease --no-daemon
           mkdir -p out/zygisk/arm64-v8a out/LICENSES
           find module/build -name libeeveeandroid.so -path '*arm64-v8a*' -exec cp {} out/zygisk/arm64-v8a/ \;
           cp module/src/main/zygisk/* out/
