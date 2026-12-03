@@ -4,7 +4,7 @@ Spotify (com.spotify.music) を Zygisk で hook し、Premium 相当の状態に
 EeveeSpotify (iOS) の DynamicPremium を Android の ProductState に置き換えた実装。
 
 ## ビルド
-Actions の build を実行。pine は CI が取得する。生成物は Release に APK と zip。
+Actions の build を実行。ArtHook は CI が固定リビジョンを取得し、arm64-v8a 向けにビルドする。生成物は Release に APK と zip。
 
 ## インストール
 1. app-release.apk をインストール

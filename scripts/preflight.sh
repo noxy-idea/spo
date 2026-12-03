@@ -1,20 +1,18 @@
 #!/usr/bin/env bash
-set -e
+set -euo pipefail
 cd "$(dirname "$0")/.."
-fail() { echo "NG: $1"; exit 1; }
+fail() { echo "NG: $1" >&2; exit 1; }
 
 [ -f module/src/main/cpp/CMakeLists.txt ] || fail "CMakeLists.txt が無い"
-grep -q 'PINE_DIR' module/src/main/cpp/CMakeLists.txt || fail "CMakeLists.txt が未更新"
-grep -q 'Fetch pine' .github/workflows/build.yml || fail "workflow に Fetch pine が無い"
-[ -f module/src/main/cpp/util/pine_compat.h ] || fail "pine_compat.h が無い"
-missing=$(grep -L 'pine_compat.h' module/src/main/cpp/hooks/*.cpp || true)
-[ -z "$missing" ] || fail "include 未置換: $missing"
+grep -q 'ARTHOOK_DIR' module/src/main/cpp/CMakeLists.txt || fail "CMakeLists.txt に ARTHOOK_DIR が無い"
+[ -f third_party/arthook/CMakeLists.txt ] || fail "ArtHook が未取得です"
+[ -f third_party/arthook/include/arthook/ArtHook.h ] || fail "ArtHook API header が無い"
+[ -f third_party/arthook/LICENSE ] || fail "ArtHook license が無い"
+[ -f module/src/main/cpp/util/arthook_compat.h ] || fail "arthook_compat.h が無い"
+missing=$(grep -L 'arthook_compat.h' module/src/main/cpp/hooks/{product_state,ads,track_rows,quality}.cpp || true)
+[ -z "$missing" ] || fail "hook adapter 未設定: $missing"
+grep -q 'arthook::Initialize' module/src/main/cpp/module.cpp || fail "ArtHook が初期化されていません"
+grep -q 'arm64-v8a' module/build.gradle.kts || fail "arm64-v8a ABI が無い"
+grep -q 'arm64-v8a' .github/workflows/build.yml || fail "workflow の arm64-v8a package が無い"
 
-[ -f third_party/pine/pine.h ] || {
-  echo "pine を取得します"
-  rm -rf third_party/pine && mkdir -p third_party
-  git clone --depth 1 https://github.com/canyie/pine third_party/pine
-}
-[ -f third_party/pine/pine.h ] || fail "pine の取得に失敗"
-
-echo "OK: すべて揃っています"
+echo "OK: ArtHook dependency, API, and ABI are configured"

@@ -2,6 +2,7 @@
 #include <unistd.h>
 #include <cstring>
 #include <thread>
+#include <arthook/ArtHook.h>
 #include "zygisk.hpp"
 #include "util/jni_util.h"
 #include "util/log.h"
@@ -43,6 +44,16 @@ public:
                 usleep(100 * 1000);
             }
             status_reset();
+            const arthook::Status init_status = arthook::Initialize(e);
+            if (init_status != arthook::Status::kOk) {
+                elog("ArtHook initialization failed: %s",
+                     arthook::StatusToString(init_status));
+                status_set("hook_engine", false, arthook::StatusToString(init_status));
+                status_flush();
+                detach_thread();
+                return;
+            }
+            status_set("hook_engine", true, "ArtHook initialized");
             hooks_product_state(e);
             hooks_ads(e);
             hooks_track_rows(e);

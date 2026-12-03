@@ -8,7 +8,7 @@ mkdir -p .github/workflows gradle/wrapper scripts \
   app/src/main/java/com/eevee/android/ui \
   app/src/main/res/layout app/src/main/res/values \
   app/src/main/res/drawable app/src/main/res/mipmap-anydpi-v26 \
-  module/src/main/cpp/pine module/src/main/cpp/util module/src/main/cpp/hooks \
+  module/src/main/cpp/util module/src/main/cpp/hooks \
   module/src/main/zygisk third_party
 
 # ---------- ルート ----------
@@ -51,7 +51,7 @@ local.properties
 .idea/
 out/
 EeveeAndroid.zip
-third_party/pine
+third_party/arthook
 EEVEE_EOF
 
 if curl -fsSL https://www.gnu.org/licenses/gpl-3.0.txt -o LICENSE 2>/dev/null; then
@@ -67,7 +67,7 @@ Spotify (com.spotify.music) を Zygisk で hook し、Premium 相当の状態に
 EeveeSpotify (iOS) の DynamicPremium を Android の ProductState に置き換えた実装。
 
 ## ビルド
-Actions の build を実行。pine は CI が取得する。生成物は Release に APK と zip。
+Actions の build を実行。ArtHook は固定リビジョンで取得し、arm64-v8a 向けにビルドする。生成物は Release に APK と zip。
 
 ## インストール
 1. app-release.apk をインストール
@@ -347,7 +347,7 @@ android {
         externalNativeBuild {
             cmake {
                 arguments += listOf("-DANDROID_STL=c++_static")
-                abiFilters += listOf("arm64-v8a", "x86_64")
+                abiFilters += listOf("arm64-v8a")
                 cppFlags += "-std=c++20"
             }
         }
@@ -369,14 +369,13 @@ project(eeveeandroid CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-get_filename_component(PINE_DIR
-    "${CMAKE_CURRENT_SOURCE_DIR}/../../../../third_party/pine" ABSOLUTE)
-if(NOT EXISTS "${PINE_DIR}/pine.h")
-    message(FATAL_ERROR "pine が見つかりません: ${PINE_DIR}")
+get_filename_component(ARTHOOK_DIR
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../../../third_party/arthook" ABSOLUTE)
+if(NOT EXISTS "${ARTHOOK_DIR}/include/arthook/ArtHook.h")
+    message(FATAL_ERROR "ArtHook が見つかりません: ${ARTHOOK_DIR}")
 endif()
 
-set(PINE_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-add_subdirectory("${PINE_DIR}" "${CMAKE_BINARY_DIR}/pine")
+add_subdirectory("${ARTHOOK_DIR}" "${CMAKE_BINARY_DIR}/arthook")
 
 add_library(eeveeandroid SHARED
     module.cpp
@@ -389,11 +388,9 @@ add_library(eeveeandroid SHARED
     hooks/quality.cpp
     hooks/settings_entry.cpp)
 
-target_include_directories(eeveeandroid PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}"
-    "${PINE_DIR}")
+target_include_directories(eeveeandroid PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 
-target_link_libraries(eeveeandroid pine log android)
+target_link_libraries(eeveeandroid PRIVATE arthook::arthook log android)
 target_compile_options(eeveeandroid PRIVATE -fvisibility=hidden -fno-exceptions -fno-rtti -O2)
 EEVEE_EOF
 
@@ -480,18 +477,28 @@ struct Api {
     }
 EEVEE_EOF
 
-cat > module/src/main/cpp/pine/pine.h <<'EEVEE_EOF'
+cat > module/src/main/cpp/util/arthook_compat.h <<'EEVEE_EOF'
 #pragma once
-#include <pine.h>
-EEVEE_EOF
+#include <arthook/ArtHook.h>
+#include "log.h"
 
-cat > module/src/main/cpp/util/pine_compat.h <<'EEVEE_EOF'
-#pragma once
-#include <pine.h>
+namespace eevee::native_hook {
+inline bool hook(JNIEnv* env, jclass clazz, jmethodID method, void* replacement, void** backup) {
+    jobject reflected = env->ToReflectedMethod(clazz, method, JNI_FALSE);
+    if (!reflected) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        elog("ArtHook could not reflect target method");
+        return false;
+    }
 
-namespace pine {
-inline bool hook(jmethodID method, void* replace, void** backup) {
-    return Hook(art::ArtMethod::FromReflectedMethod(method), replace, backup);
+    const arthook::Status result =
+        arthook::HookReflected(env, reflected, replacement, backup);
+    env->DeleteLocalRef(reflected);
+    if (result != arthook::Status::kOk) {
+        elog("ArtHook failed: %s", arthook::StatusToString(result));
+        return false;
+    }
+    return true;
 }
 }
 EEVEE_EOF
@@ -611,7 +618,7 @@ cat > module/src/main/cpp/hooks/product_state.cpp <<'EEVEE_EOF'
 #include "product_state.h"
 #include "../util/jni_util.h"
 #include "../util/log.h"
-#include "../util/pine_compat.h"
+#include "../util/arthook_compat.h"
 #include "../util/status.h"
 
 namespace {
@@ -644,7 +651,9 @@ void hooks_product_state(JNIEnv*) {
         jmethodID m = e->GetMethodID(c, t.method, t.sig);
         if (!m) { e->ExceptionClear(); ++missing; continue; }
         void* orig = nullptr;
-        if (pine::hook(m, (void*)(t.value ? ret_true : ret_false), &orig)) ++installed;
+        if (eevee::native_hook::hook(
+                e, c, m, reinterpret_cast<void*>(t.value ? ret_true : ret_false), &orig))
+            ++installed;
     }
     elog("product_state: %d ok / %d missing", installed, missing);
     status_set("premium", installed >= 6,
@@ -661,7 +670,7 @@ EEVEE_EOF
 cat > module/src/main/cpp/hooks/ads.cpp <<'EEVEE_EOF'
 #include "ads.h"
 #include "../util/jni_util.h"
-#include "../util/pine_compat.h"
+#include "../util/arthook_compat.h"
 #include "../util/status.h"
 
 namespace {
@@ -687,7 +696,7 @@ void hooks_ads(JNIEnv*) {
         if (!c) { e->ExceptionClear(); continue; }
         jmethodID m = e->GetMethodID(c, t.m, t.s);
         if (!m) { e->ExceptionClear(); continue; }
-        if (pine::hook(m, (void*)ret_false, nullptr)) ++ok;
+        if (eevee::native_hook::hook(e, c, m, reinterpret_cast<void*>(ret_false), nullptr)) ++ok;
     }
     status_set("ads", ok >= 3, ok >= 3 ? "広告フラグ無効化" : "hook 不足");
 }
@@ -702,7 +711,7 @@ EEVEE_EOF
 cat > module/src/main/cpp/hooks/track_rows.cpp <<'EEVEE_EOF'
 #include "track_rows.h"
 #include "../util/jni_util.h"
-#include "../util/pine_compat.h"
+#include "../util/arthook_compat.h"
 #include "../util/status.h"
 
 namespace { jboolean ret_true(JNIEnv*, jobject) { return JNI_TRUE; } }
@@ -720,7 +729,9 @@ void hooks_track_rows(JNIEnv*) {
         if (!c) { e->ExceptionClear(); continue; }
         for (auto* mn : {"isEnabled", "isTrackRowsEnabled", "canShowTrackRows"}) {
             jmethodID m = e->GetMethodID(c, mn, "()Z");
-            if (m && pine::hook(m, (void*)ret_true, nullptr)) ++ok;
+            if (m && eevee::native_hook::hook(
+                         e, c, m, reinterpret_cast<void*>(ret_true), nullptr))
+                ++ok;
         }
     }
     status_set("track_rows", ok > 0, ok ? "曲行表示 ON" : "hook 不足");
@@ -736,7 +747,7 @@ EEVEE_EOF
 cat > module/src/main/cpp/hooks/quality.cpp <<'EEVEE_EOF'
 #include "quality.h"
 #include "../util/jni_util.h"
-#include "../util/pine_compat.h"
+#include "../util/arthook_compat.h"
 #include "../util/status.h"
 
 namespace { jboolean ret_true(JNIEnv*, jobject) { return JNI_TRUE; } }
@@ -754,7 +765,9 @@ void hooks_quality(JNIEnv*) {
         jclass c = e->FindClass(p[0]);
         if (!c) { e->ExceptionClear(); continue; }
         jmethodID m = e->GetMethodID(c, p[1], p[2]);
-        if (m && pine::hook(m, (void*)ret_true, nullptr)) ++ok;
+        if (m && eevee::native_hook::hook(
+                     e, c, m, reinterpret_cast<void*>(ret_true), nullptr))
+            ++ok;
     }
     status_set("quality", ok > 0, ok ? "最高音質を選択可能" : "hook 不足");
 }
@@ -769,14 +782,16 @@ EEVEE_EOF
 cat > module/src/main/cpp/hooks/settings_entry.cpp <<'EEVEE_EOF'
 #include "settings_entry.h"
 #include "../util/jni_util.h"
-#include "../util/pine_compat.h"
+#include "../util/log.h"
+#include <arthook/Hooked.h>
 #include "../util/status.h"
 
 namespace {
-void (*orig_onCreatePreferences)(JNIEnv*, jobject, jobject, jstring) = nullptr;
+arthook::Hooked g_onCreatePreferences;
 
 void onCreatePreferences_hook(JNIEnv* e, jobject thiz, jobject bundle, jstring key) {
-    if (orig_onCreatePreferences) orig_onCreatePreferences(e, thiz, bundle, key);
+    g_onCreatePreferences.invoke<void>(e, thiz, bundle, key);
+    if (e->ExceptionCheck()) return;
 
     jclass cls = e->GetObjectClass(thiz);
     jmethodID getScreen = e->GetMethodID(cls, "getPreferenceScreen",
@@ -835,11 +850,18 @@ void hooks_settings_entry(JNIEnv*) {
     }
     jmethodID m = e->GetMethodID(c, "onCreatePreferences",
                                  "(Landroid/os/Bundle;Ljava/lang/String;)V");
-    if (m && pine::hook(m, (void*)onCreatePreferences_hook,
-                        (void**)&orig_onCreatePreferences))
+    const arthook::Status result = m
+        ? g_onCreatePreferences.install(
+              e, c, "onCreatePreferences", "(Landroid/os/Bundle;Ljava/lang/String;)V",
+              reinterpret_cast<void*>(onCreatePreferences_hook))
+        : arthook::Status::kMethodNotFound;
+    if (result == arthook::Status::kOk)
         status_set("settings_entry", true, "設定 hook 登録");
-    else
+    else {
+        elog("ArtHook could not install settings hook: %s",
+             arthook::StatusToString(result));
         status_set("settings_entry", false, "hook 失敗");
+    }
 }
 EEVEE_EOF
 
@@ -848,6 +870,7 @@ cat > module/src/main/cpp/module.cpp <<'EEVEE_EOF'
 #include <unistd.h>
 #include <cstring>
 #include <thread>
+#include <arthook/ArtHook.h>
 #include "zygisk.hpp"
 #include "util/jni_util.h"
 #include "util/log.h"
@@ -889,6 +912,16 @@ public:
                 usleep(100 * 1000);
             }
             status_reset();
+            const arthook::Status init_status = arthook::Initialize(e);
+            if (init_status != arthook::Status::kOk) {
+                elog("ArtHook initialization failed: %s",
+                     arthook::StatusToString(init_status));
+                status_set("hook_engine", false, arthook::StatusToString(init_status));
+                status_flush();
+                detach_thread();
+                return;
+            }
+            status_set("hook_engine", true, "ArtHook initialized");
             hooks_product_state(e);
             hooks_ads(e);
             hooks_track_rows(e);
@@ -950,25 +983,23 @@ EEVEE_EOF
 # ---------- scripts ----------
 cat > scripts/preflight.sh <<'EEVEE_EOF'
 #!/usr/bin/env bash
-set -e
+set -euo pipefail
 cd "$(dirname "$0")/.."
-fail() { echo "NG: $1"; exit 1; }
+fail() { echo "NG: $1" >&2; exit 1; }
 
 [ -f module/src/main/cpp/CMakeLists.txt ] || fail "CMakeLists.txt が無い"
-grep -q 'PINE_DIR' module/src/main/cpp/CMakeLists.txt || fail "CMakeLists.txt が未更新"
-grep -q 'Fetch pine' .github/workflows/build.yml || fail "workflow に Fetch pine が無い"
-[ -f module/src/main/cpp/util/pine_compat.h ] || fail "pine_compat.h が無い"
-missing=$(grep -L 'pine_compat.h' module/src/main/cpp/hooks/*.cpp || true)
-[ -z "$missing" ] || fail "include 未置換: $missing"
+grep -q 'ARTHOOK_DIR' module/src/main/cpp/CMakeLists.txt || fail "CMakeLists.txt に ARTHOOK_DIR が無い"
+[ -f third_party/arthook/CMakeLists.txt ] || fail "ArtHook が未取得です"
+[ -f third_party/arthook/include/arthook/ArtHook.h ] || fail "ArtHook API header が無い"
+[ -f third_party/arthook/LICENSE ] || fail "ArtHook license が無い"
+[ -f module/src/main/cpp/util/arthook_compat.h ] || fail "arthook_compat.h が無い"
+missing=$(grep -L 'arthook_compat.h' module/src/main/cpp/hooks/{product_state,ads,track_rows,quality}.cpp || true)
+[ -z "$missing" ] || fail "hook adapter 未設定: $missing"
+grep -q 'arthook::Initialize' module/src/main/cpp/module.cpp || fail "ArtHook が初期化されていません"
+grep -q 'arm64-v8a' module/build.gradle.kts || fail "arm64-v8a ABI が無い"
+grep -q 'arm64-v8a' .github/workflows/build.yml || fail "workflow の arm64-v8a package が無い"
 
-[ -f third_party/pine/pine.h ] || {
-  echo "pine を取得します"
-  rm -rf third_party/pine && mkdir -p third_party
-  git clone --depth 1 https://github.com/canyie/pine third_party/pine
-}
-[ -f third_party/pine/pine.h ] || fail "pine の取得に失敗"
-
-echo "OK: すべて揃っています"
+echo "OK: ArtHook dependency, API, and ABI are configured"
 EEVEE_EOF
 chmod +x scripts/preflight.sh
 
@@ -987,22 +1018,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Fetch pine
-        run: |
-          set -e
-          rm -rf third_party/pine
-          mkdir -p third_party
-          git clone --depth 1 https://github.com/canyie/pine third_party/pine
-          test -f third_party/pine/pine.h
-          echo "pine OK: $(git -C third_party/pine rev-parse --short HEAD)"
-
-      - name: Preflight
-        run: ./scripts/preflight.sh
-
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Fetch ArtHook
+        run: ./scripts/fetch_arthook.sh
+
+      - name: Preflight
+        run: ./scripts/preflight.sh
 
       - name: Install SDK packages
         run: |
@@ -1013,25 +1042,21 @@ jobs:
           "$SDKM" --install "platform-tools" "platforms;android-34" \
             "build-tools;34.0.0" "ndk;26.1.10909125" > /dev/null
 
-      - name: Gradle wrapper
-        run: |
-          if [ ! -x gradlew ]; then gradle wrapper --gradle-version 8.7; fi
-          chmod +x gradlew
-
       - name: Build APK
-        run: ./gradlew :app:assembleRelease --no-daemon
+        run: gradle :app:assembleRelease --no-daemon
 
       - name: Package module zip
         run: |
           set -e
-          ./gradlew :module:externalNativeBuildRelease --no-daemon
-          mkdir -p out/zygisk/arm64-v8a out/zygisk/x86_64
+          gradle :module:externalNativeBuildRelease --no-daemon
+          mkdir -p out/zygisk/arm64-v8a out/LICENSES
           find module/build -name libeeveeandroid.so -path '*arm64-v8a*' -exec cp {} out/zygisk/arm64-v8a/ \;
-          find module/build -name libeeveeandroid.so -path '*x86_64*' -exec cp {} out/zygisk/x86_64/ \;
           cp module/src/main/zygisk/* out/
+          cp third_party/arthook/LICENSE out/LICENSES/ArtHook-Apache-2.0.txt
           cd out && zip -r ../EeveeAndroid.zip . && cd ..
 
       - uses: softprops/action-gh-release@v2
+        if: github.ref == 'refs/heads/main'
         with:
           tag_name: v1.0.0-${{ github.run_number }}
           files: |
@@ -1039,12 +1064,42 @@ jobs:
             EeveeAndroid.zip
 EEVEE_EOF
 
-# ---------- pine 取得と wrapper ----------
-if [ ! -f third_party/pine/pine.h ]; then
-  rm -rf third_party/pine && mkdir -p third_party
-  git clone --depth 1 https://github.com/canyie/pine third_party/pine || \
-    echo "pine の取得に失敗。CI でも取得するので push は可能"
+# ---------- ArtHook ----------
+cat > scripts/fetch_arthook.sh <<'EEVEE_EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+readonly repository="https://github.com/aimardcr/ArtHook.git"
+readonly revision="30fd9239e096c0e05d4745a3e13e456486a0e7c2"
+readonly destination="third_party/arthook"
+
+mkdir -p third_party
+if [ ! -d "$destination/.git" ]; then
+  if [ -e "$destination" ]; then
+    echo "Refusing to overwrite non-git path: $destination" >&2
+    exit 1
+  fi
+  git init -q "$destination"
+  git -C "$destination" remote add origin "$repository"
 fi
+
+if [ "$(git -C "$destination" remote get-url origin)" != "$repository" ]; then
+  echo "Unexpected ArtHook remote in $destination" >&2
+  exit 1
+fi
+
+git -C "$destination" fetch -q --depth 1 origin "$revision"
+git -C "$destination" checkout -q --detach FETCH_HEAD
+test -f "$destination/CMakeLists.txt"
+test -f "$destination/include/arthook/ArtHook.h"
+test -f "$destination/LICENSE"
+echo "ArtHook revision: $(git -C "$destination" rev-parse --short HEAD)"
+EEVEE_EOF
+chmod +x scripts/fetch_arthook.sh
+
+./scripts/fetch_arthook.sh || \
+  echo "ArtHook の取得に失敗。CI でも取得するので生成は続けます"
 
 if command -v gradle > /dev/null 2>&1; then
   gradle wrapper --gradle-version 8.7 > /dev/null
