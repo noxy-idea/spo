@@ -756,15 +756,16 @@ void hooks_quality(JNIEnv*) {
     JNIEnv* e = attach_thread();
     if (!e) return;
     int ok = 0;
-    const char* pairs[][2] = {
+    struct Target { const char* cls; const char* method; const char* sig; };
+    const Target pairs[] = {
         {"com/spotify/player/model/AudioQuality", "isVeryHighAvailable", "()Z"},
         {"com/spotify/player/model/AudioQuality", "isHighAvailable",     "()Z"},
         {"com/spotify/player/model/AudioQuality", "isLosslessAvailable", "()Z"},
     };
-    for (auto& p : pairs) {
-        jclass c = e->FindClass(p[0]);
+    for (const auto& p : pairs) {
+        jclass c = e->FindClass(p.cls);
         if (!c) { e->ExceptionClear(); continue; }
-        jmethodID m = e->GetMethodID(c, p[1], p[2]);
+        jmethodID m = e->GetMethodID(c, p.method, p.sig);
         if (m && eevee::native_hook::hook(
                      e, c, m, reinterpret_cast<void*>(ret_true), nullptr))
             ++ok;
@@ -896,7 +897,8 @@ public:
         const char* name = env->GetStringUTFChars(args->nice_name, nullptr);
         is_target_ = name && strcmp(name, kPkg) == 0;
         if (name) env->ReleaseStringUTFChars(args->nice_name, name);
-        if (is_target_) api_->setOption(zygisk::Option::FORCE_DENYLIST_UNMOUNT, true);
+        if (is_target_)
+            api_->setOption(api_, zygisk::Option::FORCE_DENYLIST_UNMOUNT, true);
     }
 
     void postAppSpecialize(const zygisk::AppSpecializeArgs*) override {

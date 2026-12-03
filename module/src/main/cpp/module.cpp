@@ -28,7 +28,8 @@ public:
         const char* name = env->GetStringUTFChars(args->nice_name, nullptr);
         is_target_ = name && strcmp(name, kPkg) == 0;
         if (name) env->ReleaseStringUTFChars(args->nice_name, name);
-        if (is_target_) api_->setOption(zygisk::Option::FORCE_DENYLIST_UNMOUNT, true);
+        if (is_target_)
+            api_->setOption(api_, zygisk::Option::FORCE_DENYLIST_UNMOUNT, true);
     }
 
     void postAppSpecialize(const zygisk::AppSpecializeArgs*) override {
