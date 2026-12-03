@@ -1,0 +1,9 @@
+.gradle/
+build/
+.cxx/
+local.properties
+*.iml
+.idea/
+out/
+EeveeAndroid.zip
+third_party/pine
