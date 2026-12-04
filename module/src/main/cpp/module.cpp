@@ -10,6 +10,7 @@
 #include "hooks/ads.h"
 #include "hooks/track_rows.h"
 #include "hooks/quality.h"
+#include "hooks/plan_line.h"
 #include "hooks/settings_entry.h"
 
 static const char* kPkg = "com.spotify.music";
@@ -47,6 +48,7 @@ public:
             hooks_ads(e);
             hooks_track_rows(e);
             hooks_quality(e);
+            hooks_plan_line(e);
             hooks_settings_entry(e);
             status_flush();
             elog("hooks installed");
