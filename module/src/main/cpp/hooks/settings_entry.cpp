@@ -12,12 +12,12 @@ void onCreatePreferences_hook(JNIEnv* e, jobject thiz, jobject bundle, jstring k
     jclass cls = e->GetObjectClass(thiz);
     jmethodID getScreen = e->GetMethodID(cls, "getPreferenceScreen",
                                          "()Landroidx/preference/PreferenceScreen;");
-    if (!getScreen) { e->ExceptionClear(); return; }
+    if (!getScreen) { e->ExceptionClear(); status_set("settings_entry", false, "getPreferenceScreen 不在"); return; }
     jobject screen = e->CallObjectMethod(thiz, getScreen);
-    if (!screen) return;
+    if (!screen) { status_set("settings_entry", false, "PreferenceScreen 不在"); return; }
 
     jclass pCls = e->FindClass("androidx/preference/Preference");
-    if (!pCls) { e->ExceptionClear(); return; }
+    if (!pCls) { e->ExceptionClear(); status_set("settings_entry", false, "Preference 不在"); return; }
     jmethodID pInit = e->GetMethodID(pCls, "<init>", "(Landroid/content/Context;)V");
     jmethodID getCtx = e->GetMethodID(cls, "requireContext", "()Landroid/content/Context;");
     jobject ctx = e->CallObjectMethod(thiz, getCtx);
@@ -48,10 +48,14 @@ void onCreatePreferences_hook(JNIEnv* e, jobject thiz, jobject bundle, jstring k
     jclass sCls = e->GetObjectClass(screen);
     jmethodID add = e->GetMethodID(sCls, "addPreference",
                                    "(Landroidx/preference/Preference;)Z");
-    if (add) e->CallBooleanMethod(screen, add, pref);
-    else e->ExceptionClear();
-
-    status_set("settings_entry", true, "設定に項目を注入");
+    if (!add) {
+        e->ExceptionClear();
+        status_set("settings_entry", false, "addPreference 不在");
+        return;
+    }
+    bool added = e->CallBooleanMethod(screen, add, pref);
+    if (e->ExceptionCheck()) { e->ExceptionClear(); added = false; }
+    status_set("settings_entry", added, added ? "設定に項目を注入" : "addPreference 失敗");
 }
 }
 
@@ -68,7 +72,7 @@ void hooks_settings_entry(JNIEnv*) {
                                  "(Landroid/os/Bundle;Ljava/lang/String;)V");
     if (m && pine::hook(m, (void*)onCreatePreferences_hook,
                         (void**)&orig_onCreatePreferences))
-        status_set("settings_entry", true, "設定 hook 登録");
+        status_set("settings_entry", false, "hook 登録 (未注入)");
     else
         status_set("settings_entry", false, "hook 失敗");
 }
