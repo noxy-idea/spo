@@ -1,6 +1,6 @@
 # EeveeSpotify for Android
 
-Spotify (com.spotify.music) を Xposed で hook し、Premium 相当の状態にする。
+Spotify (com.spotify.music) を Xposed で hook する。
 EeveeSpotify (iOS) の DynamicPremium を Android の ProductState に置き換えた実装。
 
 Vector / LSPosed 用の Xposed モジュール。Zygisk の zip は不要。
