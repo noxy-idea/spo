@@ -1,6 +1,7 @@
 package com.eevee.android.xposed
 
 import android.content.Intent
+import android.content.res.Resources
 import android.os.Bundle
 import androidx.preference.Preference
 import androidx.preference.PreferenceFragmentCompat
@@ -12,6 +13,7 @@ import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
 import de.robv.android.xposed.callbacks.XC_LoadPackage
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Vector / LSPosed 用エントリ。
@@ -20,6 +22,7 @@ import java.io.File
 class HookEntry : IXposedHookLoadPackage {
 
     private val results = linkedMapOf<String, Pair<Boolean, String>>()
+    private val planIds = ConcurrentHashMap<Int, Boolean>()
 
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
         if (lpparam.packageName != TARGET) return
@@ -31,6 +34,7 @@ class HookEntry : IXposedHookLoadPackage {
             ads(cl)
             trackRows(cl)
             quality(cl)
+            planLine(cl)
             settingsEntry(cl)
         }.onFailure { XposedBridge.log("eevee: fatal ${it.message}") }
 
@@ -81,6 +85,49 @@ class HookEntry : IXposedHookLoadPackage {
         mark("quality", ok > 0, if (ok > 0) "最高音質を選択可能" else "フック不足")
     }
 
+    /** プラン行の文字列を「ツール名 + 有効機能」に差し替える。 */
+    private fun planLine(cl: ClassLoader) {
+        var ok = 0
+        runCatching {
+            XposedHelpers.findAndHookMethod(
+                Resources::class.java, "getString", Int::class.javaPrimitiveType,
+                object : XC_MethodHook() {
+                    override fun afterHookedMethod(p: MethodHookParam) {
+                        val id = p.args[0] as Int
+                        if (isPlanId(p.thisObject as Resources, id)) p.result = statusLine()
+                    }
+                }
+            )
+        }.onFailure { XposedBridge.log("eevee: plan getString ${it.message}") }
+            .onSuccess { ok++ }
+        runCatching {
+            XposedHelpers.findAndHookMethod(
+                Resources::class.java, "getText", Int::class.javaPrimitiveType,
+                object : XC_MethodHook() {
+                    override fun afterHookedMethod(p: MethodHookParam) {
+                        val id = p.args[0] as Int
+                        if (isPlanId(p.thisObject as Resources, id)) p.result = statusLine()
+                    }
+                }
+            )
+        }.onFailure { XposedBridge.log("eevee: plan getText ${it.message}") }
+            .onSuccess { ok++ }
+
+        mark("plan_line", ok > 0, if (ok > 0) "プラン行を差し替え" else "hook 失敗")
+    }
+
+    private fun isPlanId(res: Resources, id: Int): Boolean {
+        planIds[id]?.let { return it }
+        val hit = runCatching { res.getResourceName(id).contains("plan") }.getOrDefault(false)
+        planIds[id] = hit
+        return hit
+    }
+
+    private fun statusLine(): String {
+        val on = results.filterValues { it.first }.keys.filter { it != "settings_entry" }
+        return "spo — 有効: " + if (on.isEmpty()) "なし" else on.joinToString(", ")
+    }
+
     private fun settingsEntry(cl: ClassLoader) {
         val ok = runCatching {
             XposedHelpers.findAndHookMethod(
@@ -95,12 +142,13 @@ class HookEntry : IXposedHookLoadPackage {
             )
         }.isSuccess
 
-        mark("settings_entry", ok, if (ok) "設定行フック登録" else "フック失敗")
+        mark("settings_entry", false, if (ok) "hook 登録 (未注入)" else "フック失敗")
     }
 
     private fun inject(fragment: PreferenceFragmentCompat) {
         val ctx = fragment.requireContext()
-        val screen = fragment.preferenceScreen ?: return
+        val screen = fragment.preferenceScreen
+            ?: return mark("settings_entry", false, "PreferenceScreen 不在")
 
         val pref = Preference(ctx).apply {
             title = "EeveeSpotify for Android"
@@ -110,8 +158,8 @@ class HookEntry : IXposedHookLoadPackage {
                 .setClassName("com.eevee.android", "com.eevee.android.ui.SettingsActivity")
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        screen.addPreference(pref)
-        mark("settings_entry", true, "設定に項目を注入")
+        val added = runCatching { screen.addPreference(pref) }.getOrDefault(false)
+        mark("settings_entry", added, if (added) "設定に項目を注入" else "addPreference 失敗")
     }
 
     // ---------- ユーティリティ ----------
