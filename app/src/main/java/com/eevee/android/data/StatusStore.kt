@@ -28,6 +28,7 @@ object StatusStore {
         "ads" to "広告・アップセル除去",
         "track_rows" to "アーティストの曲行表示",
         "quality" to "高音質の選択解放",
+        "plan_line" to "プラン行への状態表示",
         "settings_entry" to "設定行の注入",
     )
 }
