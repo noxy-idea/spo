@@ -21,6 +21,20 @@ void status_set(const char* id, bool ok, const char* detail) {
     g_items.push_back({id, detail, ok});
 }
 
+std::string status_line() {
+    std::lock_guard l(g_lock);
+    std::string s = "spo — 有効: ";
+    bool first = true;
+    for (auto& i : g_items) {
+        if (!i.ok || i.id == "settings_entry") continue;
+        if (!first) s += ", ";
+        s += i.id;
+        first = false;
+    }
+    if (first) s += "なし";
+    return s;
+}
+
 void status_flush() {
     std::lock_guard l(g_lock);
     FILE* f = fopen(kPath, "w");
