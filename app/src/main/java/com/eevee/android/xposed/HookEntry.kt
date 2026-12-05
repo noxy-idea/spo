@@ -3,8 +3,6 @@ package com.eevee.android.xposed
 import android.content.Intent
 import android.content.res.Resources
 import android.os.Bundle
-import androidx.preference.Preference
-import androidx.preference.PreferenceFragmentCompat
 import de.robv.android.xposed.IXposedHookLoadPackage
 import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XC_MethodHook.MethodHookParam
@@ -20,39 +18,40 @@ import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Vector / LSPosed 用エントリ。
- * クラス名を正規表現で監視し、見つかった時点で 0 引数 boolean を総なめして潰す。
- * 名前固定フックをやめたので Spotify のバージョン差に耐える。
+ * Spotify は分割 APK でクラスを別ローダに置くため、findClass ではなく
+ * ClassLoader.loadClass を監視して「読み込まれた瞬間」にフックする。
  */
 class HookEntry : IXposedHookLoadPackage {
 
     private val results = linkedMapOf<String, Pair<Boolean, String>>()
     private val seen = Collections.newSetFromMap(ConcurrentHashMap<Class<*>, Boolean>())
     private val planIds = ConcurrentHashMap<Int, Boolean>()
+    private var isMain = false
 
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
         if (lpparam.packageName != TARGET) return
-        if (lpparam.processName != lpparam.packageName) return
+        isMain = lpparam.processName == lpparam.packageName
+
+        XposedBridge.log("eevee: load ${lpparam.processName} v${lpparam.appInfo?.versionName}")
 
         if (File(OFF_FILE).exists()) {
-            mark("premium", false, "kill switch (/sdcard/Download/eevee_off)")
+            mark("premium", false, "kill switch")
             return
         }
 
-        val cl = lpparam.classLoader
         runCatching {
             watch()
-            scanStatic(cl)
             if (on("plan_line")) planLine()
-            if (on("settings_entry")) settingsEntry(cl)
+            if (on("settings_entry")) watchSettings()
         }.onFailure { XposedBridge.log("eevee: fatal ${it.message}") }
-
-        flush()
     }
 
     // ---------- クラス監視 ----------
 
-    private val fastKeys = listOf("Product", "AdRules", "Premium", "TrackRows", "AudioQuality", "AdsRules")
-    private val targetName = Regex("(ProductState|ProductUtils|PremiumUtils|AdRules|AdsRules|TrackRowsPolicy|AudioQuality)")
+    private val fastKeys = listOf("Product", "AdRules", "Premium", "TrackRows", "AudioQuality", "AdsRules", "Preference")
+    private val targetName = Regex(
+        "(ProductState|ProductUtils|PremiumUtils|AdRules|AdsRules|TrackRowsPolicy|AudioQuality|PreferenceFragmentCompat)"
+    )
 
     private fun watch() {
         XposedBridge.hookAllMethods(
@@ -70,20 +69,21 @@ class HookEntry : IXposedHookLoadPackage {
         )
     }
 
-    /** 起動時点で既にロード済みの候補を先に処理する。 */
-    private fun scanStatic(cl: ClassLoader) {
+    private fun watchSettings() {
+        // 既にロード済みなら即フック（通常は未ロードなので loadClass 監視側が拾う）
         for (n in listOf(
-            "com.spotify.player.model.ProductState",
+            "androidx.preference.PreferenceFragmentCompat",
             "com.spotify.music.ads.AdRules",
-            "com.spotify.music.features.ads.AdRules",
+            "com.spotify.player.model.ProductState",
         )) {
-            val c = runCatching { XposedHelpers.findClass(n, cl) }.getOrNull() ?: continue
+            val c = runCatching { XposedHelpers.findClass(n, javaClass.classLoader) }.getOrNull() ?: continue
             if (seen.add(c)) runCatching { apply(c) }
         }
     }
 
     private fun apply(c: Class<*>) {
         val n = c.name
+        XposedBridge.log("eevee: apply $n")
         when {
             n.contains("AdRules") || n.contains("AdsRules") -> {
                 if (!on("ads")) return
@@ -105,10 +105,12 @@ class HookEntry : IXposedHookLoadPackage {
                 val ok = hookBooleans(c, ENABLED_KEYS, true)
                 mark("quality", ok > 0, if (ok > 0) "高音質を解放" else "フック不足")
             }
+            n.endsWith("PreferenceFragmentCompat") -> {
+                if (!on("settings_entry")) return
+                hookSettings(c)
+            }
         }
     }
-
-    // ---------- boolean 総なめ ----------
 
     private fun hookBooleans(c: Class<*>, names: List<String>?, value: Boolean): Int {
         var n = 0
@@ -153,7 +155,57 @@ class HookEntry : IXposedHookLoadPackage {
         return n
     }
 
-    // ---------- プラン行 / 設定行 ----------
+    // ---------- 設定行 ----------
+
+    private fun hookSettings(c: Class<*>) {
+        val m = c.declaredMethods.firstOrNull {
+            it.name == "onCreatePreferences" && it.parameterTypes.size == 2 &&
+                it.parameterTypes[0] == Bundle::class.java &&
+                it.parameterTypes[1] == String::class.java
+        } ?: run { mark("settings_entry", false, "onCreatePreferences 不在"); return }
+
+        val ok = runCatching {
+            XposedBridge.hookMethod(m, object : XC_MethodHook() {
+                override fun afterHookedMethod(p: MethodHookParam) {
+                    runCatching { inject(p.thisObject) }
+                        .onFailure { XposedBridge.log("eevee: inject ${it.message}") }
+                }
+            })
+        }.isSuccess
+        mark("settings_entry", ok, if (ok) "hook 登録" else "フック失敗")
+    }
+
+    /** 別クラスローダの型を cast せず、全部リフレクションで扱う。 */
+    private fun inject(fragment: Any) {
+        val ctx = runCatching { XposedHelpers.callMethod(fragment, "requireContext") }.getOrNull()
+            ?: return mark("settings_entry", false, "context 不在")
+        val screen = runCatching { XposedHelpers.callMethod(fragment, "getPreferenceScreen") }.getOrNull()
+            ?: return mark("settings_entry", false, "PreferenceScreen 不在")
+
+        val prefCls = runCatching {
+            XposedHelpers.findClass("androidx.preference.Preference", fragment.javaClass.classLoader)
+        }.getOrNull() ?: return mark("settings_entry", false, "Preference 不在")
+
+        val pref = runCatching { XposedHelpers.newInstance(prefCls, ctx) }.getOrNull()
+            ?: return mark("settings_entry", false, "Preference 生成失敗")
+
+        runCatching {
+            XposedHelpers.callMethod(pref, "setTitle", "EeveeSpotify for Android")
+            XposedHelpers.callMethod(pref, "setSummary", "Premium 偽装 / 広告除去 / 動作状態")
+            XposedHelpers.callMethod(pref, "setKey", "eevee_settings_entry")
+            val i = Intent()
+                .setClassName("com.eevee.android", "com.eevee.android.ui.SettingsActivity")
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            XposedHelpers.callMethod(pref, "setIntent", i)
+        }
+
+        val added = runCatching {
+            XposedHelpers.callMethod(screen, "addPreference", pref) as Boolean
+        }.getOrDefault(false)
+        mark("settings_entry", added, if (added) "設定に項目を注入" else "addPreference 失敗")
+    }
+
+    // ---------- プラン行 ----------
 
     private fun planLine() {
         var ok = 0
@@ -187,38 +239,6 @@ class HookEntry : IXposedHookLoadPackage {
         return "spo — 有効: " + if (on.isEmpty()) "なし" else on.joinToString(", ")
     }
 
-    private fun settingsEntry(cl: ClassLoader) {
-        val ok = runCatching {
-            XposedHelpers.findAndHookMethod(
-                "androidx.preference.PreferenceFragmentCompat", cl,
-                "onCreatePreferences", Bundle::class.java, String::class.java,
-                object : XC_MethodHook() {
-                    override fun afterHookedMethod(p: MethodHookParam) {
-                        runCatching { inject(p.thisObject as PreferenceFragmentCompat) }
-                            .onFailure { XposedBridge.log("eevee: inject ${it.message}") }
-                    }
-                }
-            )
-        }.isSuccess
-        mark("settings_entry", ok, if (ok) "hook 登録" else "フック失敗")
-    }
-
-    private fun inject(fragment: PreferenceFragmentCompat) {
-        val ctx = fragment.requireContext()
-        val screen = fragment.preferenceScreen
-            ?: return mark("settings_entry", false, "PreferenceScreen 不在")
-        val pref = Preference(ctx).apply {
-            title = "EeveeSpotify for Android"
-            summary = "Premium 偽装 / 広告除去 / 動作状態"
-            key = "eevee_settings_entry"
-            intent = Intent()
-                .setClassName("com.eevee.android", "com.eevee.android.ui.SettingsActivity")
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        val added = runCatching { screen.addPreference(pref) }.getOrDefault(false)
-        mark("settings_entry", added, if (added) "設定に項目を注入" else "addPreference 失敗")
-    }
-
     // ---------- ユーティリティ ----------
 
     private fun on(id: String): Boolean =
@@ -231,6 +251,7 @@ class HookEntry : IXposedHookLoadPackage {
     }
 
     private fun flush() {
+        if (!isMain) return
         val json = buildString {
             append("{\"active\":true,\"items\":[")
             results.entries.forEachIndexed { i, (id, v) ->
