@@ -12,116 +12,175 @@ import de.robv.android.xposed.XC_MethodReplacement
 import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
 import de.robv.android.xposed.callbacks.XC_LoadPackage
+import org.json.JSONObject
 import java.io.File
+import java.lang.reflect.Method
+import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Vector / LSPosed 用エントリ。
- * すべて「boolean を定数に差し替える」フックなので XC_MethodReplacement で足りる。
+ * クラス名を正規表現で監視し、見つかった時点で 0 引数 boolean を総なめして潰す。
+ * 名前固定フックをやめたので Spotify のバージョン差に耐える。
  */
 class HookEntry : IXposedHookLoadPackage {
 
     private val results = linkedMapOf<String, Pair<Boolean, String>>()
+    private val seen = Collections.newSetFromMap(ConcurrentHashMap<Class<*>, Boolean>())
     private val planIds = ConcurrentHashMap<Int, Boolean>()
 
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
         if (lpparam.packageName != TARGET) return
         if (lpparam.processName != lpparam.packageName) return
 
+        if (File(OFF_FILE).exists()) {
+            mark("premium", false, "kill switch (/sdcard/Download/eevee_off)")
+            return
+        }
+
         val cl = lpparam.classLoader
         runCatching {
-            premium(cl)
-            ads(cl)
-            trackRows(cl)
-            quality(cl)
-            planLine(cl)
-            settingsEntry(cl)
+            watch()
+            scanStatic(cl)
+            if (on("plan_line")) planLine()
+            if (on("settings_entry")) settingsEntry(cl)
         }.onFailure { XposedBridge.log("eevee: fatal ${it.message}") }
 
         flush()
     }
 
-    // ---------- 各フック ----------
+    // ---------- クラス監視 ----------
 
-    private fun premium(cl: ClassLoader) {
-        var ok = 0
-        for (m in listOf(
-            "isPremium", "isProductPremium", "isUnrestricted",
-            "isShuffleEnabled", "isOnDemandEnabled", "isOfflineEnabled", "isDownloadEnabled"
-        )) if (const(cl, "com.spotify.player.model.ProductState", m, true)) ok++
-        for (m in listOf("isFree", "isAdsEnabled"))
-            if (const(cl, "com.spotify.player.model.ProductState", m, false)) ok++
-        if (const(cl, "com.spotify.music.premium.PremiumUtils", "isPremium", true)) ok++
+    private val fastKeys = listOf("Product", "AdRules", "Premium", "TrackRows", "AudioQuality", "AdsRules")
+    private val targetName = Regex("(ProductState|ProductUtils|PremiumUtils|AdRules|AdsRules|TrackRowsPolicy|AudioQuality)")
 
-        mark("premium", ok >= 6, if (ok >= 6) "ProductState = premium" else "フック不足 ($ok)")
-    }
-
-    private fun ads(cl: ClassLoader) {
-        var ok = 0
-        for (m in listOf(
-            "isAdsEnabled", "isAudioAdsEnabled", "isDisplayAdsEnabled",
-            "isSponsoredPlaylistEnabled", "isMarqueeEnabled", "isLeaveBehindEnabled"
-        )) if (const(cl, "com.spotify.music.ads.AdRules", m, false)) ok++
-
-        mark("ads", ok >= 3, if (ok >= 3) "広告フラグ無効化" else "フック不足 ($ok)")
-    }
-
-    private fun trackRows(cl: ClassLoader) {
-        var ok = 0
-        for (cls in listOf(
-            "com.spotify.music.features.artist.TrackRowsPolicy",
-            "com.spotify.music.features.artisthub.TrackRowsPolicy"
-        )) for (m in listOf("isEnabled", "isTrackRowsEnabled", "canShowTrackRows"))
-            if (const(cl, cls, m, true)) ok++
-
-        mark("track_rows", ok > 0, if (ok > 0) "曲行表示 ON" else "フック不足")
-    }
-
-    private fun quality(cl: ClassLoader) {
-        var ok = 0
-        for (m in listOf("isVeryHighAvailable", "isHighAvailable", "isLosslessAvailable"))
-            if (const(cl, "com.spotify.player.model.AudioQuality", m, true)) ok++
-
-        mark("quality", ok > 0, if (ok > 0) "最高音質を選択可能" else "フック不足")
-    }
-
-    /** プラン行の文字列を「ツール名 + 有効機能」に差し替える。 */
-    private fun planLine(cl: ClassLoader) {
-        var ok = 0
-        runCatching {
-            XposedHelpers.findAndHookMethod(
-                Resources::class.java, "getString", Int::class.javaPrimitiveType,
-                object : XC_MethodHook() {
-                    override fun afterHookedMethod(p: MethodHookParam) {
-                        val id = p.args[0] as Int
-                        if (isPlanId(p.thisObject as Resources, id)) p.result = statusLine()
-                    }
+    private fun watch() {
+        XposedBridge.hookAllMethods(
+            ClassLoader::class.java, "loadClass",
+            object : XC_MethodHook() {
+                override fun afterHookedMethod(p: MethodHookParam) {
+                    val c = p.result as? Class<*> ?: return
+                    val n = c.name
+                    if (fastKeys.none { n.contains(it) }) return
+                    if (!targetName.containsMatchIn(n)) return
+                    if (!seen.add(c)) return
+                    runCatching { apply(c) }.onFailure { XposedBridge.log("eevee: apply $n ${it.message}") }
                 }
-            )
-        }.onFailure { XposedBridge.log("eevee: plan getString ${it.message}") }
-            .onSuccess { ok++ }
-        runCatching {
-            XposedHelpers.findAndHookMethod(
-                Resources::class.java, "getText", Int::class.javaPrimitiveType,
-                object : XC_MethodHook() {
-                    override fun afterHookedMethod(p: MethodHookParam) {
-                        val id = p.args[0] as Int
-                        if (isPlanId(p.thisObject as Resources, id)) p.result = statusLine()
-                    }
-                }
-            )
-        }.onFailure { XposedBridge.log("eevee: plan getText ${it.message}") }
-            .onSuccess { ok++ }
+            }
+        )
+    }
 
+    /** 起動時点で既にロード済みの候補を先に処理する。 */
+    private fun scanStatic(cl: ClassLoader) {
+        for (n in listOf(
+            "com.spotify.player.model.ProductState",
+            "com.spotify.music.ads.AdRules",
+            "com.spotify.music.features.ads.AdRules",
+        )) {
+            val c = runCatching { XposedHelpers.findClass(n, cl) }.getOrNull() ?: continue
+            if (seen.add(c)) runCatching { apply(c) }
+        }
+    }
+
+    private fun apply(c: Class<*>) {
+        val n = c.name
+        when {
+            n.contains("AdRules") || n.contains("AdsRules") -> {
+                if (!on("ads")) return
+                val ok = hookBooleans(c, AD_KEYS, false)
+                mark("ads", ok >= 2, if (ok >= 2) "広告フラグ $ok 件" else "フック不足 ($ok)")
+            }
+            n.contains("ProductState") || n.contains("PremiumUtils") || n.contains("ProductUtils") -> {
+                if (!on("premium")) return
+                val ok = hookBooleans(c, null, true) + hookPlanStrings(c)
+                mark("premium", ok >= 3, if (ok >= 3) "ProductState 偽装 $ok 件" else "フック不足 ($ok)")
+            }
+            n.contains("TrackRowsPolicy") -> {
+                if (!on("track_rows")) return
+                val ok = hookBooleans(c, ENABLED_KEYS, true)
+                mark("track_rows", ok > 0, if (ok > 0) "曲行表示 ON" else "フック不足")
+            }
+            n.contains("AudioQuality") -> {
+                if (!on("quality")) return
+                val ok = hookBooleans(c, ENABLED_KEYS, true)
+                mark("quality", ok > 0, if (ok > 0) "高音質を解放" else "フック不足")
+            }
+        }
+    }
+
+    // ---------- boolean 総なめ ----------
+
+    private fun hookBooleans(c: Class<*>, names: List<String>?, value: Boolean): Int {
+        var n = 0
+        for (m in c.declaredMethods) {
+            if (m.returnType != Boolean::class.javaPrimitiveType) continue
+            if (m.parameterTypes.isNotEmpty()) continue
+            val name = m.name.lowercase()
+            val v = if (names != null) {
+                if (names.any { name.contains(it) }) value else null
+            } else when {
+                FORCE_FALSE.any { name.contains(it) } -> false
+                FORCE_TRUE.any { name.contains(it) } -> true
+                else -> null
+            } ?: continue
+            if (hookBool(m, v)) n++
+        }
+        return n
+    }
+
+    private fun hookBool(m: Method, v: Boolean): Boolean = runCatching {
+        m.isAccessible = true
+        XposedBridge.hookMethod(m, object : XC_MethodReplacement() {
+            override fun replaceHookedMethod(p: MethodHookParam): Any = v
+        })
+    }.isSuccess
+
+    private fun hookPlanStrings(c: Class<*>): Int {
+        var n = 0
+        for (m in c.declaredMethods) {
+            if (m.returnType != String::class.java) continue
+            if (m.parameterTypes.isNotEmpty()) continue
+            val name = m.name.lowercase()
+            if (!name.contains("plan") && !name.contains("product")) continue
+            val ok = runCatching {
+                m.isAccessible = true
+                XposedBridge.hookMethod(m, object : XC_MethodHook() {
+                    override fun afterHookedMethod(p: MethodHookParam) { p.result = "premium" }
+                })
+            }.isSuccess
+            if (ok) n++
+        }
+        return n
+    }
+
+    // ---------- プラン行 / 設定行 ----------
+
+    private fun planLine() {
+        var ok = 0
+        for (name in listOf("getString", "getText")) {
+            val done = runCatching {
+                XposedHelpers.findAndHookMethod(
+                    Resources::class.java, name, Int::class.javaPrimitiveType,
+                    object : XC_MethodHook() {
+                        override fun afterHookedMethod(p: MethodHookParam) {
+                            val id = p.args[0] as Int
+                            if (isPlanId(p.thisObject as Resources, id)) p.result = statusLine()
+                        }
+                    }
+                )
+            }.isSuccess
+            if (done) ok++
+        }
         mark("plan_line", ok > 0, if (ok > 0) "プラン行を差し替え" else "hook 失敗")
     }
 
-    private fun isPlanId(res: Resources, id: Int): Boolean {
-        planIds[id]?.let { return it }
-        val hit = runCatching { res.getResourceName(id).contains("plan") }.getOrDefault(false)
-        planIds[id] = hit
-        return hit
-    }
+    private fun isPlanId(res: Resources, id: Int): Boolean =
+        planIds.getOrPut(id) {
+            val leaf = runCatching { res.getResourceName(id) }.getOrNull()?.substringAfterLast('/')
+                ?: return@getOrPut false
+            leaf.contains("plan") &&
+                (leaf.endsWith("_name") || leaf.endsWith("_title") || leaf.endsWith("_label"))
+        }
 
     private fun statusLine(): String {
         val on = results.filterValues { it.first }.keys.filter { it != "settings_entry" }
@@ -134,22 +193,20 @@ class HookEntry : IXposedHookLoadPackage {
                 "androidx.preference.PreferenceFragmentCompat", cl,
                 "onCreatePreferences", Bundle::class.java, String::class.java,
                 object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        runCatching { inject(param.thisObject as PreferenceFragmentCompat) }
+                    override fun afterHookedMethod(p: MethodHookParam) {
+                        runCatching { inject(p.thisObject as PreferenceFragmentCompat) }
                             .onFailure { XposedBridge.log("eevee: inject ${it.message}") }
                     }
                 }
             )
         }.isSuccess
-
-        mark("settings_entry", false, if (ok) "hook 登録 (未注入)" else "フック失敗")
+        mark("settings_entry", ok, if (ok) "hook 登録" else "フック失敗")
     }
 
     private fun inject(fragment: PreferenceFragmentCompat) {
         val ctx = fragment.requireContext()
         val screen = fragment.preferenceScreen
             ?: return mark("settings_entry", false, "PreferenceScreen 不在")
-
         val pref = Preference(ctx).apply {
             title = "EeveeSpotify for Android"
             summary = "Premium 偽装 / 広告除去 / 動作状態"
@@ -164,19 +221,15 @@ class HookEntry : IXposedHookLoadPackage {
 
     // ---------- ユーティリティ ----------
 
-    private fun const(cl: ClassLoader, cls: String, method: String, value: Boolean): Boolean =
-        runCatching {
-            XposedHelpers.findAndHookMethod(cls, cl, method, object : XC_MethodReplacement() {
-                override fun replaceHookedMethod(param: MethodHookParam): Any = value
-            })
-        }.onFailure { XposedBridge.log("eevee: miss $cls#$method ${it.message}") }.isSuccess
+    private fun on(id: String): Boolean =
+        runCatching { JSONObject(File(FLAG_FILE).readText()).optBoolean(id, true) }.getOrDefault(true)
 
     private fun mark(id: String, ok: Boolean, detail: String) {
         results[id] = ok to detail
         XposedBridge.log("eevee: $id ok=$ok $detail")
+        runCatching { flush() }
     }
 
-    /** 状態をファイルに落とす。UI 側がこれを読む。 */
     private fun flush() {
         val json = buildString {
             append("{\"active\":true,\"items\":[")
@@ -188,17 +241,28 @@ class HookEntry : IXposedHookLoadPackage {
         }
         for (path in OUTPUTS) {
             runCatching {
-                File(path).parentFile?.mkdirs()
-                File(path).writeText(json)
+                val f = File(path)
+                f.parentFile?.mkdirs()
+                f.writeText(json)
             }.onFailure { XposedBridge.log("eevee: write $path ${it.message}") }
         }
     }
 
     private companion object {
         const val TARGET = "com.spotify.music"
+        const val FLAG_FILE = "/sdcard/Download/eevee_hooks.json"
+        const val OFF_FILE = "/sdcard/Download/eevee_off"
+
         val OUTPUTS = listOf(
-            "/data/local/tmp/eevee_status.json",
-            "/storage/emulated/0/Android/data/com.eevee.android/files/status.json"
+            "/sdcard/Download/eevee_status.json",
+            "/data/data/com.spotify.music/files/eevee_status.json",
         )
+        val FORCE_FALSE = listOf("free", "ads", "advert", "sponsored", "marquee", "leavebehind")
+        val FORCE_TRUE = listOf(
+            "premium", "unrestricted", "ondemand", "on_demand", "offline",
+            "download", "shuffle", "available", "enabled", "allowed"
+        )
+        val AD_KEYS = listOf("enabled", "ads", "advert", "sponsored", "marquee", "leavebehind")
+        val ENABLED_KEYS = listOf("enabled", "available", "can", "show", "allowed")
     }
 }

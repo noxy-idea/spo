@@ -25,6 +25,12 @@ class SettingsActivity : AppCompatActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        items = StatusStore.load(this)
+        (findViewById<RecyclerView>(R.id.list).adapter)?.notifyDataSetChanged()
+    }
+
     inner class Adapter : RecyclerView.Adapter<VH>() {
         override fun onCreateViewHolder(p: ViewGroup, v: Int) =
             VH(layoutInflater.inflate(R.layout.item_status, p, false))
